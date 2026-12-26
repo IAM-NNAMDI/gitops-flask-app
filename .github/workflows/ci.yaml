@@ -12,10 +12,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: application-ci-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   IMAGE_NAME: gitops-flask-app
 
 jobs:
+
   test:
     name: Application Testing
     runs-on: ubuntu-latest
@@ -50,19 +55,25 @@ jobs:
     runs-on: ubuntu-latest
     needs: test
 
+    outputs:
+      image_tag: ${{ steps.image.outputs.tag }}
+
     steps:
       - name: Checkout source code
         uses: actions/checkout@v7
 
       - name: Generate image tag
+        id: image
         run: |
-          echo "IMAGE_TAG=sha-${GITHUB_SHA}" >> "$GITHUB_ENV"
+          IMAGE_TAG="sha-${GITHUB_SHA}"
+          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
+          echo "tag=$IMAGE_TAG" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v3
 
       - name: Build Docker image
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@v6
         with:
           context: .
           load: true
@@ -82,18 +93,8 @@ jobs:
       - name: Run container smoke tests
         run: |
           cleanup() {
-            echo "===== Container status ====="
             docker ps -a
-
-            echo "===== Container logs ====="
             docker logs gitops-flask-test || true
-
-            echo "===== Container state ====="
-            docker inspect \
-              --format='{{json .State}}' \
-              gitops-flask-test || true
-
-            echo "===== Removing test container ====="
             docker rm -f gitops-flask-test || true
           }
 
@@ -104,8 +105,6 @@ jobs:
             -p 127.0.0.1:5000:5000 \
             "$IMAGE_NAME:$IMAGE_TAG"
 
-          echo "Waiting for application startup..."
-
           curl --fail --silent --show-error \
             --retry 15 \
             --retry-all-errors \
@@ -114,23 +113,16 @@ jobs:
             --max-time 5 \
             http://127.0.0.1:5000/health
 
-          echo "Testing readiness endpoint..."
           curl -fsS http://127.0.0.1:5000/ready
-
-          echo "Testing homepage..."
           curl -fsS http://127.0.0.1:5000/
-
-          echo "Testing application information..."
           curl -fsS http://127.0.0.1:5000/api/info
-
-          echo "Testing Prometheus metrics..."
           curl -fsS http://127.0.0.1:5000/metrics > /dev/null
 
           echo "All container smoke tests passed."
 
       - name: Login to Docker Hub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-        uses: docker/login-action@v4
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
@@ -142,11 +134,88 @@ jobs:
         run: |
           IMAGE="$DOCKERHUB_USERNAME/$IMAGE_NAME"
 
-          docker tag "$IMAGE_NAME:$IMAGE_TAG" "$IMAGE:$IMAGE_TAG"
+          docker tag \
+            "$IMAGE_NAME:$IMAGE_TAG" \
+            "$IMAGE:$IMAGE_TAG"
 
           docker push "$IMAGE:$IMAGE_TAG"
 
-          echo "Published image: $IMAGE:$IMAGE_TAG"
-
           echo "### Published Docker Image" >> "$GITHUB_STEP_SUMMARY"
           echo "\`$IMAGE:$IMAGE_TAG\`" >> "$GITHUB_STEP_SUMMARY"
+
+  update-gitops:
+    name: Update GitOps Development Environment
+    runs-on: ubuntu-latest
+    needs: build-scan-publish
+
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+    steps:
+      - name: Checkout GitOps repository
+        uses: actions/checkout@v7
+        with:
+          repository: IAM-NNAMDI/gitops-k8s-config
+          ref: main
+          token: ${{ secrets.GITOPS_TOKEN }}
+          path: gitops-config
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Update development image tag
+        env:
+          NEW_TAG: ${{ needs.build-scan-publish.outputs.image_tag }}
+        working-directory: gitops-config
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from pathlib import Path
+
+          path = Path("environments/dev.yaml")
+          tag = os.environ["NEW_TAG"]
+
+          if not re.fullmatch(r"sha-[0-9a-f]{40}", tag):
+              raise ValueError("Invalid image tag")
+
+          content = path.read_text()
+
+          updated, count = re.subn(
+              r'(?m)^  tag:.*$',
+              f'  tag: "{tag}"',
+              content
+          )
+
+          if count != 1:
+              raise ValueError("Expected exactly one image tag")
+
+          path.write_text(updated)
+
+          print(f"Development image updated to {tag}")
+          PY
+
+          git diff -- environments/dev.yaml
+
+      - name: Commit and push GitOps changes
+        working-directory: gitops-config
+        env:
+          NEW_TAG: ${{ needs.build-scan-publish.outputs.image_tag }}
+        run: |
+          git config user.name "gitops-ci-bot"
+          git config user.email "gitops-ci-bot@users.noreply.github.com"
+
+          git add environments/dev.yaml
+
+          if git diff --cached --quiet; then
+            echo "Image tag is already up to date."
+            exit 0
+          fi
+
+          git commit -m "deploy(dev): update image to $NEW_TAG"
+          git push origin main
+
+          echo "### GitOps Deployment Update" >> "$GITHUB_STEP_SUMMARY"
+          echo "Environment: Development" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image tag: $NEW_TAG" >> "$GITHUB_STEP_SUMMARY"
