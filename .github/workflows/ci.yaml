@@ -1,4 +1,3 @@
-
 name: GitOps Application CI
 
 on:
@@ -82,21 +81,52 @@ jobs:
 
       - name: Run container smoke tests
         run: |
+          cleanup() {
+            echo "===== Container status ====="
+            docker ps -a
+
+            echo "===== Container logs ====="
+            docker logs gitops-flask-test || true
+
+            echo "===== Container state ====="
+            docker inspect \
+              --format='{{json .State}}' \
+              gitops-flask-test || true
+
+            echo "===== Removing test container ====="
+            docker rm -f gitops-flask-test || true
+          }
+
+          trap cleanup EXIT
+
           docker run -d \
             --name gitops-flask-test \
             -p 127.0.0.1:5000:5000 \
-            $IMAGE_NAME:$IMAGE_TAG
+            "$IMAGE_NAME:$IMAGE_TAG"
 
-          trap 'docker logs gitops-flask-test; docker rm -f gitops-flask-test' EXIT
+          echo "Waiting for application startup..."
 
           curl --fail --silent --show-error \
-            --retry 15 --retry-connrefused \
+            --retry 15 \
+            --retry-all-errors \
             --retry-delay 2 \
+            --connect-timeout 3 \
+            --max-time 5 \
             http://127.0.0.1:5000/health
 
+          echo "Testing readiness endpoint..."
           curl -fsS http://127.0.0.1:5000/ready
+
+          echo "Testing homepage..."
+          curl -fsS http://127.0.0.1:5000/
+
+          echo "Testing application information..."
           curl -fsS http://127.0.0.1:5000/api/info
+
+          echo "Testing Prometheus metrics..."
           curl -fsS http://127.0.0.1:5000/metrics > /dev/null
+
+          echo "All container smoke tests passed."
 
       - name: Login to Docker Hub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -113,7 +143,10 @@ jobs:
           IMAGE="$DOCKERHUB_USERNAME/$IMAGE_NAME"
 
           docker tag "$IMAGE_NAME:$IMAGE_TAG" "$IMAGE:$IMAGE_TAG"
+
           docker push "$IMAGE:$IMAGE_TAG"
 
           echo "Published image: $IMAGE:$IMAGE_TAG"
 
+          echo "### Published Docker Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$IMAGE:$IMAGE_TAG\`" >> "$GITHUB_STEP_SUMMARY"
